@@ -66,3 +66,32 @@ def add_card_uid(df: Frame) -> Frame:
             separator="_",
         ),
     )
+
+
+def add_velocity_features(df: Frame) -> Frame:
+    """Add card velocity features (step 4.3a). Requires the ``uid`` column.
+
+    For each transaction, look only at EARLIER transactions of the same card:
+
+    - ``card_txn_1h``: number of earlier transactions in the past hour
+    - ``card_txn_24h``: number of earlier transactions in the past 24 hours
+    - ``card_prev_txns``: number of earlier transactions since the data started
+    - ``secs_since_prev_txn``: seconds since the card's previous transaction
+      (null for the card's first transaction)
+
+    Windows use ``closed="left"``: a transaction is never counted in its own
+    window, and nothing after it is used, so there is no leakage from the
+    future. The result is sorted by time (ties broken by TransactionID), which
+    the rolling windows require.
+
+    At scoring time (step 7) the same values must come from a store of each
+    card's recent transactions, not from a batch of future data.
+    """
+    dt = "TransactionDT"
+    one = pl.col(dt).is_not_null().cast(pl.Int32)  # a column of 1s, same length as the data
+    return df.sort([dt, "TransactionID"]).with_columns(
+        card_txn_1h=one.rolling_sum_by(dt, window_size=f"{SECONDS_PER_HOUR}i", closed="left").over("uid"),
+        card_txn_24h=one.rolling_sum_by(dt, window_size=f"{SECONDS_PER_DAY}i", closed="left").over("uid"),
+        card_prev_txns=pl.int_range(pl.len()).over("uid"),
+        secs_since_prev_txn=(pl.col(dt) - pl.col(dt).shift(1)).over("uid"),
+    )

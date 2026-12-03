@@ -7,7 +7,7 @@ import polars as pl
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "src"))
 
-from features import add_card_uid, add_simple_features  # noqa: E402
+from features import add_card_uid, add_simple_features, add_velocity_features  # noqa: E402
 
 DAY = 86_400
 
@@ -62,3 +62,38 @@ def test_simple_features():
     assert out["is_round_amt"].to_list() == [False, True]
     assert out["has_3_decimals"].to_list() == [True, False]
     assert out["has_identity"].to_list() == [True, False]
+
+
+HOUR = 3_600
+
+
+def make_card_history(times: list[int], uids: list[str] | None = None) -> pl.DataFrame:
+    uids = uids or ["card_a"] * len(times)
+    return pl.DataFrame({
+        "TransactionID": list(range(len(times))),
+        "TransactionDT": times,
+        "uid": uids,
+    })
+
+
+def test_velocity_counts_only_earlier_transactions():
+    # Times: 0, 10 min, 1 h, 1 h 10 min, then 2 days later
+    times = [0, 600, HOUR, HOUR + 600, 2 * DAY]
+    out = add_velocity_features(make_card_history(times))
+    assert out["card_txn_1h"].to_list() == [0, 1, 2, 2, 0]
+    assert out["card_txn_24h"].to_list() == [0, 1, 2, 3, 0]
+    assert out["card_prev_txns"].to_list() == [0, 1, 2, 3, 4]
+    assert out["secs_since_prev_txn"].to_list() == [None, 600, 3_000, 600, 2 * DAY - HOUR - 600]
+
+
+def test_velocity_is_computed_per_card():
+    out = add_velocity_features(make_card_history([0, 60, 120], ["card_a", "card_b", "card_a"]))
+    assert out["card_txn_1h"].to_list() == [0, 0, 1]
+    assert out["secs_since_prev_txn"].to_list() == [None, None, 120]
+
+
+def test_velocity_ignores_future_rows():
+    # Input deliberately out of time order: the function must sort first
+    out = add_velocity_features(make_card_history([HOUR, 0]))
+    assert out["TransactionDT"].to_list() == [0, HOUR]
+    assert out["card_txn_24h"].to_list() == [0, 1]
