@@ -7,7 +7,12 @@ import polars as pl
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "src"))
 
-from features import add_card_uid, add_simple_features, add_velocity_features  # noqa: E402
+from features import (  # noqa: E402
+    add_amount_vs_card_features,
+    add_card_uid,
+    add_simple_features,
+    add_velocity_features,
+)
 
 DAY = 86_400
 
@@ -97,3 +102,35 @@ def test_velocity_ignores_future_rows():
     out = add_velocity_features(make_card_history([HOUR, 0]))
     assert out["TransactionDT"].to_list() == [0, HOUR]
     assert out["card_txn_24h"].to_list() == [0, 1]
+
+
+def make_card_amounts(amounts: list[float], uids: list[str] | None = None) -> pl.DataFrame:
+    uids = uids or ["card_a"] * len(amounts)
+    return pl.DataFrame({
+        "TransactionID": list(range(len(amounts))),
+        "TransactionDT": [i * HOUR for i in range(len(amounts))],
+        "TransactionAmt": amounts,
+        "uid": uids,
+    })
+
+
+def test_amount_compares_with_earlier_transactions_only():
+    out = add_amount_vs_card_features(make_card_amounts([10.0, 20.0, 30.0, 300.0]))
+    assert out["card_prev_mean_amt"].to_list() == [None, 10.0, 15.0, 20.0]
+    assert out["card_prev_max_amt"].to_list() == [None, 10.0, 20.0, 30.0]
+    assert out["amt_to_card_mean"].to_list() == [None, 2.0, 2.0, 15.0]
+    # z-score needs 2 earlier amounts: (30 - 15) / std(10, 20) = 15 / 7.071...
+    z = out["amt_card_zscore"].to_list()
+    assert z[:2] == [None, None]
+    assert abs(z[2] - 15 / 50 ** 0.5) < 1e-9
+
+
+def test_amount_features_are_per_card():
+    out = add_amount_vs_card_features(make_card_amounts([10.0, 500.0, 30.0], ["card_a", "card_b", "card_a"]))
+    assert out["card_prev_mean_amt"].to_list() == [None, None, 10.0]
+    assert out["amt_to_card_mean"].to_list() == [None, None, 3.0]
+
+
+def test_amount_zscore_is_null_when_history_is_constant():
+    out = add_amount_vs_card_features(make_card_amounts([25.0, 25.0, 25.0, 40.0]))
+    assert out["amt_card_zscore"].to_list() == [None, None, None, None]

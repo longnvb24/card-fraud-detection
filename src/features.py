@@ -14,6 +14,7 @@ Frame = TypeVar("Frame", pl.DataFrame, pl.LazyFrame)
 
 SECONDS_PER_HOUR = 3_600
 SECONDS_PER_DAY = 86_400
+MIN_STD_AMT = 0.01  # below one cent, treat a card's spending as constant
 
 
 def add_simple_features(df: Frame) -> Frame:
@@ -94,4 +95,52 @@ def add_velocity_features(df: Frame) -> Frame:
         card_txn_24h=one.rolling_sum_by(dt, window_size=f"{SECONDS_PER_DAY}i", closed="left").over("uid"),
         card_prev_txns=pl.int_range(pl.len()).over("uid"),
         secs_since_prev_txn=(pl.col(dt) - pl.col(dt).shift(1)).over("uid"),
+    )
+
+
+def add_amount_vs_card_features(df: Frame) -> Frame:
+    """Compare each amount with the card's usual spending (step 4.3b). Requires ``uid``.
+
+    For each transaction, use only EARLIER transactions of the same card:
+
+    - ``card_prev_mean_amt``: average amount of the card's earlier transactions
+    - ``card_prev_max_amt``: largest earlier amount
+    - ``amt_to_card_mean``: this amount divided by ``card_prev_mean_amt``
+      (2.0 = twice what the card usually spends)
+    - ``amt_card_zscore``: (amount - earlier mean) / earlier standard deviation;
+      needs at least 2 earlier transactions whose amounts differ by more than
+      a cent (otherwise the standard deviation is about 0 and the ratio explodes)
+
+    All are null for a card's first transaction (no history yet). Running sums
+    minus the current row give "earlier only", so nothing from the current or
+    later rows leaks in.
+    The result is sorted by time, like ``add_velocity_features``.
+    """
+    amt = pl.col("TransactionAmt")
+    n_prev = pl.int_range(pl.len()).over("uid")
+    prev_sum = (amt.cum_sum() - amt).over("uid")
+    prev_sum_sq = ((amt * amt).cum_sum() - amt * amt).over("uid")
+    prev_max = amt.cum_max().shift(1).over("uid")
+
+    prev_mean = pl.when(n_prev > 0).then(prev_sum / n_prev)
+    # Sample variance from running sums; clip tiny negative values from rounding
+    prev_var = pl.when(n_prev > 1).then(
+        ((prev_sum_sq - prev_sum * prev_sum / n_prev) / (n_prev - 1)).clip(lower_bound=0)
+    )
+    prev_std = prev_var.sqrt()
+
+    return (
+        df.sort(["TransactionDT", "TransactionID"])
+        .with_columns(
+            card_prev_mean_amt=prev_mean,
+            card_prev_max_amt=prev_max,
+            card_prev_std_amt=prev_std,
+        )
+        .with_columns(
+            amt_to_card_mean=amt / pl.col("card_prev_mean_amt"),
+            amt_card_zscore=pl.when(pl.col("card_prev_std_amt") > MIN_STD_AMT).then(
+                (amt - pl.col("card_prev_mean_amt")) / pl.col("card_prev_std_amt")
+            ),
+        )
+        .drop("card_prev_std_amt")
     )
